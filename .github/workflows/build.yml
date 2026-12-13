@@ -5,6 +5,9 @@ on:
   push:
     branches: [ main, master ]
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -34,7 +37,19 @@ jobs:
             sketch/softscreen
           ls -la out/
 
-      - name: 上传固件
+      - name: 把固件提交进仓库（供 jsDelivr 下载）
+        run: |
+          mkdir -p firmware
+          cp out/softscreen.ino.merged.bin firmware/
+          cp out/softscreen.ino.bin firmware/ 2>/dev/null || true
+          ls -la firmware/
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add firmware/
+          git commit -m "firmware: build $(date -u +%Y%m%d-%H%M%S) [skip ci]" || echo "no change"
+          git push || echo "push skipped"
+
+      - name: 上传 artifact
         uses: actions/upload-artifact@v4
         with:
           name: softscreen-bin

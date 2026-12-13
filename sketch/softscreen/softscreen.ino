@@ -1,11 +1,9 @@
-// ESP32-C3 网页虚拟墨水屏（STA + AP 双模）
-// - 板子连一个 WiFi 上网（校时），同时开自己的热点给手机看屏幕
-// - 没网也能用：降级为纯 AP + 内部计时
+// ESP32-C3 网页虚拟墨水屏 —— 蜂鸣器引脚扫描版
+// 轮流把每个 GPIO 拉低/拉高，网页上显示当前正在测哪个，
+// 听声音在哪一个编号时变化，就能定位蜂鸣器引脚。
 #include <WiFi.h>
 #include <WebServer.h>
 #include <Adafruit_GFX.h>
-#include <Preferences.h>
-#include <time.h>
 
 static const int W = 296;
 static const int H = 152;
@@ -27,74 +25,59 @@ public:
 
 SoftEPD epd;
 WebServer server(80);
-Preferences prefs;
-String staSsid, staPass;
-bool staOk = false;
 
-// 把没用到的 GPIO 全部下拉：防止浮空引脚拾取 WiFi 噪声，让三极管驱动的蜂鸣器一直微响
-static void quiescePins() {
-  const uint8_t pins[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
-  for (uint8_t p : pins) pinMode(p, INPUT_PULLDOWN);
-  // 18/19 是 USB，20/21 是 UART，保持不动
-}
+const uint8_t scanPins[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 18, 19};
+const int SCAN_N = sizeof(scanPins) / sizeof(scanPins[0]);
+int scanIdx = 0;
+int scanState = 0;          // 0 = 拉低, 1 = 拉高
+unsigned long lastScan = 0;
 
 void render() {
   epd.fillScreen(0);
   epd.setTextColor(1);
 
   epd.setTextSize(2);
-  epd.setCursor(8, 8);
-  epd.print("SOFT EPD 296x152");
+  epd.setCursor(8, 6);
+  epd.print("BUZZER PIN SCAN");
 
-  struct tm ti;
-  bool hasTime = getLocalTime(&ti, 10);
+  epd.setTextSize(6);
+  epd.setCursor(30, 34);
+  epd.print("GPIO");
+  epd.print(scanPins[scanIdx]);
 
-  char big[16];
-  if (hasTime) {
-    sprintf(big, "%02d:%02d", ti.tm_hour, ti.tm_min);
-  } else {
-    unsigned long sec = millis() / 1000;
-    sprintf(big, "%02lu:%02lu", (sec / 60) % 100, sec % 60);
-  }
-  epd.setTextSize(7);
-  epd.setCursor(18, 38);
-  epd.print(big);
+  epd.setTextSize(3);
+  epd.setCursor(30, 92);
+  epd.print(scanState == 0 ? "LOW " : "HIGH");
 
   epd.setTextSize(1);
-  epd.setCursor(210, 44);
-  epd.print(hasTime ? "NTP" : "uptime");
-  epd.setCursor(210, 58);
-  epd.print(hasTime ? "synced" : "no net");
+  epd.setCursor(12, 138);
+  epd.print("听声音变化 -> 记下 GPIOnum + 电平");
 
-  // 进度条用秒
-  int sec = hasTime ? ti.tm_sec : (millis() / 1000) % 60;
-  epd.drawRect(10, 116, W - 20, 14, 1);
-  epd.fillRect(12, 118, (W - 24) * sec / 60, 10, 1);
+  // 进度条
+  epd.drawRect(200, 34, 80, 8, 1);
+  epd.fillRect(202, 36, 76 * scanIdx / (SCAN_N - 1), 4, 1);
+}
 
-  epd.setCursor(12, 136);
-  if (staOk) { epd.print("STA "); epd.print(WiFi.localIP()); }
-  else       { epd.print("AP  "); epd.print(WiFi.softAPIP()); epd.print("  (无外网)"); }
+void scanStep() {
+  for (int i = 0; i < SCAN_N; i++) pinMode(scanPins[i], INPUT);  // 全部先放高阻
+  int p = scanPins[scanIdx];
+  pinMode(p, OUTPUT);
+  digitalWrite(p, scanState == 0 ? LOW : HIGH);
+  lastScan = millis();
+  render();
 }
 
 void handleRoot() {
   String html = R"HTML(<!doctype html><html><head><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1">
-<title>虚拟墨水屏</title>
+<title>引脚扫描</title>
 <style>
-body{background:#111;color:#ddd;font-family:system-ui;margin:0;padding:16px;display:flex;flex-direction:column;align-items:center;gap:14px}
-canvas{display:block;image-rendering:pixelated;width:min(92vw,592px);height:auto;border:6px solid #333;border-radius:6px;background:#fff}
-form{display:flex;gap:6px;flex-wrap:wrap;justify-content:center}
-input{background:#222;border:1px solid #444;color:#eee;padding:8px;border-radius:6px;width:130px}
-button{background:#1f6feb;border:0;color:#fff;padding:8px 14px;border-radius:6px}
+body{background:#111;color:#ddd;font-family:system-ui;margin:0;padding:12px;display:flex;flex-direction:column;align-items:center;gap:8px}
+canvas{display:block;image-rendering:pixelated;width:min(94vw,592px);height:auto;border:6px solid #333;border-radius:6px;background:#fff}
 small{color:#888}
 </style></head><body>
 <canvas id=c width="296" height="152"></canvas>
-<form method=POST action=/save>
-<input name=s placeholder="WiFi 名称" value="__SSID__">
-<input name=p placeholder="WiFi 密码">
-<button>保存并重启</button>
-</form>
-<small id=st>连接中...</small>
+<small id=st>轮询中...</small>
 <script>
 const W=296,H=152;
 const cv=document.getElementById('c'),ctx=cv.getContext('2d');
@@ -108,13 +91,11 @@ async function tick(){
       img.data[i]=v;img.data[i+1]=v;img.data[i+2]=v;img.data[i+3]=255;
     }
     ctx.putImageData(img,0,0);
-    st.textContent='已连接 · '+new Date().toLocaleTimeString();
-    setTimeout(tick,500);
-  }catch(e){ st.textContent='断线重连中...'; setTimeout(tick,1500); }
+    setTimeout(tick,300);
+  }catch(e){ st.textContent='断线重连...'; setTimeout(tick,1200); }
 }
 tick();
 </script></body></html>)HTML";
-  html.replace("__SSID__", staSsid);
   server.send(200, "text/html; charset=utf-8", html);
 }
 
@@ -122,58 +103,26 @@ void handlePix() {
   server.send_P(200, "application/octet-stream", (const char *)fb, sizeof(fb));
 }
 
-void handleSave() {
-  String s = server.arg("s");
-  String p = server.arg("p");
-  prefs.putString("ssid", s);
-  prefs.putString("pass", p);
-  server.send(200, "text/html; charset=utf-8",
-    "<meta http-equiv=refresh content='3;URL=/'><body style='background:#111;color:#ddd;font-family:system-ui'><h3>已保存，3 秒后重启…</h3></body>");
-  delay(1200);
-  ESP.restart();
-}
-
 void setup() {
-  quiescePins();
   Serial.begin(115200);
   delay(200);
-  prefs.begin("wifi", false);
-  staSsid = prefs.getString("ssid", "");
-  staPass = prefs.getString("pass", "");
 
-  WiFi.mode(WIFI_AP_STA);
+  WiFi.mode(WIFI_AP);
   WiFi.softAP("EPAPER-C3", "12345678");
-  Serial.print("AP IP: ");
-  Serial.println(WiFi.softAPIP());
-
-  if (staSsid.length()) {
-    Serial.printf("连接 STA: %s\n", staSsid.c_str());
-    WiFi.begin(staSsid.c_str(), staPass.c_str());
-  }
-
-  configTime(8 * 3600, 0, "ntp.aliyun.com", "ntp1.aliyun.com", "pool.ntp.org");
-
   memset(fb, 0, sizeof(fb));
-  render();
 
   server.on("/", handleRoot);
   server.on("/pix", handlePix);
-  server.on("/save", HTTP_POST, handleSave);
   server.begin();
-  Serial.println("HTTP: http://192.168.4.1/");
+
+  scanStep();   // 立即开始扫描
 }
 
 void loop() {
-  static unsigned long last = 0;
-  if (millis() - last > 3000) {
-    last = millis();
-    bool wasOk = staOk;
-    staOk = (WiFi.status() == WL_CONNECTED);
-    if (staOk && !wasOk) {
-      Serial.print("STA 已连接: ");
-      Serial.println(WiFi.localIP());
-    }
-    render();
-  }
   server.handleClient();
+  if (millis() - lastScan > 1800) {
+    scanState ^= 1;
+    if (scanState == 0) scanIdx = (scanIdx + 1) % SCAN_N;
+    scanStep();
+  }
 }

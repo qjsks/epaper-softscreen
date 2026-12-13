@@ -1,8 +1,11 @@
-// ESP32-C3 网页虚拟墨水屏
-// 没有物理屏，也能在电脑/手机浏览器里看到"屏幕"画面
+// ESP32-C3 网页虚拟墨水屏（STA + AP 双模）
+// - 板子连一个 WiFi 上网（校时），同时开自己的热点给手机看屏幕
+// - 没网也能用：降级为纯 AP + 内部计时
 #include <WiFi.h>
 #include <WebServer.h>
 #include <Adafruit_GFX.h>
+#include <Preferences.h>
+#include <time.h>
 
 static const int W = 296;
 static const int H = 152;
@@ -24,41 +27,46 @@ public:
 
 SoftEPD epd;
 WebServer server(80);
+Preferences prefs;
+String staSsid, staPass;
+bool staOk = false;
 
-// 屏幕内容：一个"时钟"风格的状态页
 void render() {
   epd.fillScreen(0);
   epd.setTextColor(1);
 
-  // 顶部标题
   epd.setTextSize(2);
   epd.setCursor(8, 8);
   epd.print("SOFT EPD 296x152");
 
-  // 中间大数字（uptime 秒数，模拟时间）
-  unsigned long sec = millis() / 1000;
+  struct tm ti;
+  bool hasTime = getLocalTime(&ti, 10);
+
   char big[16];
-  sprintf(big, "%02lu:%02lu", (sec / 60) % 100, sec % 60);
+  if (hasTime) {
+    sprintf(big, "%02d:%02d", ti.tm_hour, ti.tm_min);
+  } else {
+    unsigned long sec = millis() / 1000;
+    sprintf(big, "%02lu:%02lu", (sec / 60) % 100, sec % 60);
+  }
   epd.setTextSize(7);
-  epd.setCursor(20, 40);
+  epd.setCursor(18, 38);
   epd.print(big);
 
-  // 右侧小信息
   epd.setTextSize(1);
-  epd.setCursor(200, 44);
-  epd.print("uptime");
-  epd.setCursor(200, 60);
-  epd.print("sec");
+  epd.setCursor(210, 44);
+  epd.print(hasTime ? "NTP" : "uptime");
+  epd.setCursor(210, 58);
+  epd.print(hasTime ? "synced" : "no net");
 
-  // 进度条
-  epd.drawRect(10, 118, W - 20, 16, 1);
-  int pct = (sec * 3) % 100;
-  epd.fillRect(12, 120, (W - 24) * pct / 100, 12, 1);
+  // 进度条用秒
+  int sec = hasTime ? ti.tm_sec : (millis() / 1000) % 60;
+  epd.drawRect(10, 116, W - 20, 14, 1);
+  epd.fillRect(12, 118, (W - 24) * sec / 60, 10, 1);
 
-  // 底部信息
-  epd.setCursor(12, 138);
-  epd.print("IP: ");
-  epd.print(WiFi.softAPIP());
+  epd.setCursor(12, 136);
+  if (staOk) { epd.print("STA "); epd.print(WiFi.localIP()); }
+  else       { epd.print("AP  "); epd.print(WiFi.softAPIP()); epd.print("  (无外网)"); }
 }
 
 void handleRoot() {
@@ -66,20 +74,24 @@ void handleRoot() {
 <meta name=viewport content="width=device-width,initial-scale=1">
 <title>虚拟墨水屏</title>
 <style>
-body{background:#111;color:#ddd;font-family:system-ui;margin:0;padding:16px;display:flex;flex-direction:column;align-items:center;gap:12px}
-#wrap{border:6px solid #333;border-radius:6px;box-shadow:0 0 24px #000;background:#fff}
-canvas{display:block;image-rendering:pixelated;width:min(92vw,592px);height:auto}
-button{background:#1f6feb;border:0;color:#fff;padding:8px 16px;border-radius:6px;font-size:14px}
+body{background:#111;color:#ddd;font-family:system-ui;margin:0;padding:16px;display:flex;flex-direction:column;align-items:center;gap:14px}
+canvas{display:block;image-rendering:pixelated;width:min(92vw,592px);height:auto;border:6px solid #333;border-radius:6px;background:#fff}
+form{display:flex;gap:6px;flex-wrap:wrap;justify-content:center}
+input{background:#222;border:1px solid #444;color:#eee;padding:8px;border-radius:6px;width:130px}
+button{background:#1f6feb;border:0;color:#fff;padding:8px 14px;border-radius:6px}
 small{color:#888}
 </style></head><body>
-<div id=wrap><canvas id=c width="296" height="152"></canvas></div>
-<button onclick="location.reload()">刷新</button>
+<canvas id=c width="296" height="152"></canvas>
+<form method=POST action=/save>
+<input name=s placeholder="WiFi 名称" value="__SSID__">
+<input name=p placeholder="WiFi 密码">
+<button>保存并重启</button>
+</form>
 <small id=st>连接中...</small>
 <script>
 const W=296,H=152;
 const cv=document.getElementById('c'),ctx=cv.getContext('2d');
-const img=ctx.createImageData(W,H);
-const st=document.getElementById('st');
+const img=ctx.createImageData(W,H), st=document.getElementById('st');
 async function tick(){
   try{
     const r=await fetch('/pix'); const b=new Uint8Array(await r.arrayBuffer());
@@ -95,6 +107,7 @@ async function tick(){
 }
 tick();
 </script></body></html>)HTML";
+  html.replace("__SSID__", staSsid);
   server.send(200, "text/html; charset=utf-8", html);
 }
 
@@ -102,30 +115,57 @@ void handlePix() {
   server.send_P(200, "application/octet-stream", (const char *)fb, sizeof(fb));
 }
 
+void handleSave() {
+  String s = server.arg("s");
+  String p = server.arg("p");
+  prefs.putString("ssid", s);
+  prefs.putString("pass", p);
+  server.send(200, "text/html; charset=utf-8",
+    "<meta http-equiv=refresh content='3;URL=/'><body style='background:#111;color:#ddd;font-family:system-ui'><h3>已保存，3 秒后重启…</h3></body>");
+  delay(1200);
+  ESP.restart();
+}
+
 void setup() {
   Serial.begin(115200);
   delay(200);
-  WiFi.mode(WIFI_AP);
-  bool ok = WiFi.softAP("EPAPER-C3", "12345678");
-  Serial.print("AP: ");
-  Serial.println(ok ? "EPAPER-C3 / 12345678" : "failed");
-  Serial.print("IP: ");
+  prefs.begin("wifi", false);
+  staSsid = prefs.getString("ssid", "");
+  staPass = prefs.getString("pass", "");
+
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.softAP("EPAPER-C3", "12345678");
+  Serial.print("AP IP: ");
   Serial.println(WiFi.softAPIP());
+
+  if (staSsid.length()) {
+    Serial.printf("连接 STA: %s\n", staSsid.c_str());
+    WiFi.begin(staSsid.c_str(), staPass.c_str());
+  }
+
+  configTime(8 * 3600, 0, "ntp.aliyun.com", "ntp1.aliyun.com", "pool.ntp.org");
 
   memset(fb, 0, sizeof(fb));
   render();
 
   server.on("/", handleRoot);
   server.on("/pix", handlePix);
+  server.on("/save", HTTP_POST, handleSave);
   server.begin();
   Serial.println("HTTP: http://192.168.4.1/");
 }
 
 void loop() {
-  server.handleClient();
   static unsigned long last = 0;
-  if (millis() - last > 1000) {
+  if (millis() - last > 3000) {
     last = millis();
+    bool wasOk = staOk;
+    staOk = (WiFi.status() == WL_CONNECTED);
+    if (staOk && !wasOk) {
+      Serial.print("STA 已连接: ");
+      Serial.println(WiFi.localIP());
+    }
     render();
   }
+  server.handleClient();
 }

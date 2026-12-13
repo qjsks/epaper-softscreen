@@ -31,6 +31,13 @@ Preferences prefs;
 String staSsid, staPass;
 bool staOk = false;
 
+// 把没用到的 GPIO 全部下拉：防止浮空引脚拾取 WiFi 噪声，让三极管驱动的蜂鸣器一直微响
+static void quiescePins() {
+  const uint8_t pins[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+  for (uint8_t p : pins) pinMode(p, INPUT_PULLDOWN);
+  // 18/19 是 USB，20/21 是 UART，保持不动
+}
+
 void render() {
   epd.fillScreen(0);
   epd.setTextColor(1);
@@ -127,6 +134,7 @@ void handleSave() {
 }
 
 void setup() {
+  quiescePins();
   Serial.begin(115200);
   delay(200);
   prefs.begin("wifi", false);

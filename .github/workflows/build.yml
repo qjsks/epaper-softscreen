@@ -29,7 +29,7 @@ jobs:
         run: |
           mkdir -p out
           arduino-cli compile \
-            --fqbn esp32:esp32:esp32c3 \
+            --fqbn esp32:esp32:esp32c3:CDCOnBoot=cdc \
             --output-dir out \
             sketch/softscreen
           ls -la out/

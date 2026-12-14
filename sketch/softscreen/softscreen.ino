@@ -1,8 +1,9 @@
-// ESP32-C3 蜂鸣器引脚扫描 + 日志版
-// 扫描 GPIO 0~10, 18~21，网页实时显示当前引脚/电平 + 滚动日志
+// ESP32-C3 网页虚拟墨水屏（AP+STA 双模，安全版：绝不碰 GPIO18/19 USB 引脚）
 #include <WiFi.h>
 #include <WebServer.h>
 #include <Adafruit_GFX.h>
+#include <Preferences.h>
+#include <time.h>
 
 static const int W = 296;
 static const int H = 152;
@@ -20,75 +21,78 @@ public:
     else       fb[idx] &= ~mask;
   }
 };
+
 SoftEPD epd;
 WebServer server(80);
+Preferences prefs;
+String staSsid, staPass;
+bool staOk = false;
 
-const uint8_t scanPins[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 18, 19, 20, 21};
-const int SCAN_N = sizeof(scanPins) / sizeof(scanPins[0]);
-int scanIdx = 0;
-int scanState = 0;
-unsigned long lastScan = 0;
-String logBuf = "";
-int cycle = 0;
-
-void addLog(const String &s) {
-  Serial.println(s);
-  logBuf += s + "\n";
-  if (logBuf.length() > 1500) logBuf = logBuf.substring(logBuf.length() - 1500);
+// 只把 0~10 里没用到的脚下拉（18/19 是 USB，20/21 是 UART，一律不碰）
+static void quiescePins() {
+  const uint8_t pins[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+  for (uint8_t p : pins) pinMode(p, INPUT_PULLDOWN);
 }
 
 void render() {
   epd.fillScreen(0);
   epd.setTextColor(1);
   epd.setTextSize(2);
-  epd.setCursor(8, 6);
-  epd.print("BUZZER PIN SCAN");
+  epd.setCursor(8, 8);
+  epd.print("SOFT EPD 296x152");
 
-  epd.setTextSize(6);
-  epd.setCursor(24, 34);
-  epd.print("GPIO");
-  epd.print(scanPins[scanIdx]);
+  struct tm ti;
+  bool hasTime = getLocalTime(&ti, 10);
 
-  epd.setTextSize(3);
-  epd.setCursor(30, 92);
-  epd.print(scanState == 0 ? "LOW " : "HIGH");
+  char big[16];
+  if (hasTime) sprintf(big, "%02d:%02d", ti.tm_hour, ti.tm_min);
+  else {
+    unsigned long sec = millis() / 1000;
+    sprintf(big, "%02lu:%02lu", (sec / 60) % 100, sec % 60);
+  }
+  epd.setTextSize(7);
+  epd.setCursor(18, 38);
+  epd.print(big);
 
   epd.setTextSize(1);
-  epd.setCursor(12, 138);
-  epd.print("第");
-  epd.print(cycle);
-  epd.print("轮  听声音变化 -> 记 GPIO+电平");
+  epd.setCursor(210, 44);
+  epd.print(hasTime ? "NTP" : "uptime");
+  epd.setCursor(210, 58);
+  epd.print(hasTime ? "synced" : "no net");
 
-  epd.drawRect(200, 34, 80, 8, 1);
-  epd.fillRect(202, 36, 76 * scanIdx / (SCAN_N - 1), 4, 1);
-}
+  int sec = hasTime ? ti.tm_sec : (millis() / 1000) % 60;
+  epd.drawRect(10, 116, W - 20, 14, 1);
+  epd.fillRect(12, 118, (W - 24) * sec / 60, 10, 1);
 
-void scanStep() {
-  for (int i = 0; i < SCAN_N; i++) pinMode(scanPins[i], INPUT);
-  int p = scanPins[scanIdx];
-  pinMode(p, OUTPUT);
-  digitalWrite(p, scanState == 0 ? LOW : HIGH);
-  addLog("SCAN GPIO" + String(p) + (scanState == 0 ? " LOW" : " HIGH"));
-  lastScan = millis();
-  render();
+  epd.setCursor(12, 136);
+  if (staOk) { epd.print("STA "); epd.print(WiFi.localIP()); }
+  else       { epd.print("AP  "); epd.print(WiFi.softAPIP()); epd.print("  (no net)"); }
 }
 
 void handleRoot() {
   String html = R"HTML(<!doctype html><html><head><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1">
-<title>引脚扫描</title>
+<title>Soft EPD</title>
 <style>
-body{background:#111;color:#ddd;font-family:system-ui;margin:0;padding:12px;display:flex;flex-direction:column;align-items:center;gap:10px}
-canvas{display:block;image-rendering:pixelated;width:min(94vw,592px);height:auto;border:6px solid #333;border-radius:6px;background:#fff}
-#log{width:min(94vw,592px);height:150px;overflow:auto;background:#000;color:#0f0;font:12px/1.4 monospace;padding:8px;border-radius:6px;white-space:pre-wrap}
+body{background:#111;color:#ddd;font-family:system-ui;margin:0;padding:16px;display:flex;flex-direction:column;align-items:center;gap:14px}
+canvas{display:block;image-rendering:pixelated;width:min(92vw,592px);height:auto;border:6px solid #333;border-radius:6px;background:#fff}
+form{display:flex;gap:6px;flex-wrap:wrap;justify-content:center}
+input{background:#222;border:1px solid #444;color:#eee;padding:8px;border-radius:6px;width:130px}
+button{background:#1f6feb;border:0;color:#fff;padding:8px 14px;border-radius:6px}
+small{color:#888}
 </style></head><body>
 <canvas id=c width="296" height="152"></canvas>
-<div id=log>加载中...</div>
+<form method=POST action=/save>
+<input name=s placeholder="WiFi name" value="__SSID__">
+<input name=p placeholder="WiFi password">
+<button>Save + Reboot</button>
+</form>
+<small id=st>connecting...</small>
 <script>
 const W=296,H=152;
 const cv=document.getElementById('c'),ctx=cv.getContext('2d');
-const img=ctx.createImageData(W,H), lg=document.getElementById('log');
-async function pix(){
+const img=ctx.createImageData(W,H), st=document.getElementById('st');
+async function tick(){
   try{
     const r=await fetch('/pix'); const b=new Uint8Array(await r.arrayBuffer());
     for(let y=0;y<H;y++)for(let x=0;x<W;x++){
@@ -97,51 +101,69 @@ async function pix(){
       img.data[i]=v;img.data[i+1]=v;img.data[i+2]=v;img.data[i+3]=255;
     }
     ctx.putImageData(img,0,0);
-  }catch(e){}
-  setTimeout(pix,300);
+    st.textContent='OK '+new Date().toLocaleTimeString();
+    setTimeout(tick,500);
+  }catch(e){ st.textContent='reconnecting...'; setTimeout(tick,1500); }
 }
-async function tail(){
-  try{ const r=await fetch('/log'); lg.textContent=await r.text(); lg.scrollTop=lg.scrollHeight; }catch(e){}
-  setTimeout(tail,1000);
-}
-pix(); tail();
+tick();
 </script></body></html>)HTML";
+  html.replace("__SSID__", staSsid);
   server.send(200, "text/html; charset=utf-8", html);
 }
 
 void handlePix() { server.send_P(200, "application/octet-stream", (const char *)fb, sizeof(fb)); }
-void handleLog() { server.send(200, "text/plain; charset=utf-8", logBuf); }
+
+void handleSave() {
+  String s = server.arg("s");
+  String p = server.arg("p");
+  prefs.putString("ssid", s);
+  prefs.putString("pass", p);
+  server.send(200, "text/html; charset=utf-8",
+    "<meta http-equiv=refresh content='3;URL=/'><body style='background:#111;color:#ddd;font-family:system-ui'><h3>saved, rebooting...</h3></body>");
+  delay(1200);
+  ESP.restart();
+}
 
 void setup() {
+  quiescePins();
   Serial.begin(115200);
-  delay(300);
-  Serial.println("\n\n=== BUZZER SCAN BOOT ===");
+  delay(200);
+  prefs.begin("wifi", false);
+  staSsid = prefs.getString("ssid", "");
+  staPass = prefs.getString("pass", "");
 
-  WiFi.mode(WIFI_AP);
+  WiFi.mode(WIFI_AP_STA);
   WiFi.softAP("EPAPER-C3", "12345678");
   Serial.print("AP IP: ");
   Serial.println(WiFi.softAPIP());
 
+  if (staSsid.length()) {
+    Serial.printf("STA: %s\n", staSsid.c_str());
+    WiFi.begin(staSsid.c_str(), staPass.c_str());
+  }
+  configTime(8 * 3600, 0, "ntp.aliyun.com", "ntp1.aliyun.com", "pool.ntp.org");
+
   memset(fb, 0, sizeof(fb));
-  addLog("AP ready 192.168.4.1");
-  addLog("scan pins: 0-10,18-21");
+  render();
 
   server.on("/", handleRoot);
   server.on("/pix", handlePix);
-  server.on("/log", handleLog);
+  server.on("/save", HTTP_POST, handleSave);
   server.begin();
-
-  scanStep();
+  Serial.println("HTTP: http://192.168.4.1/");
 }
 
 void loop() {
-  server.handleClient();
-  if (millis() - lastScan > 1800) {
-    scanState ^= 1;
-    if (scanState == 0) {
-      scanIdx = (scanIdx + 1) % SCAN_N;
-      if (scanIdx == 0) cycle++;
+  static unsigned long last = 0;
+  if (millis() - last > 3000) {
+    last = millis();
+    bool wasOk = staOk;
+    staOk = (WiFi.status() == WL_CONNECTED);
+    if (staOk && !wasOk) {
+      Serial.print("STA connected: ");
+      Serial.println(WiFi.localIP());
     }
-    scanStep();
+    render();
   }
+  server.handleClient();
 }
